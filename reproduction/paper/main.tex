@@ -1,0 +1,228 @@
+\documentclass[11pt,letterpaper]{article}
+\usepackage[letterpaper,textwidth=6.32in,textheight=9.17in,top=0.82in,footskip=29pt]{geometry}
+\usepackage{amsmath,amssymb,graphicx,booktabs,xcolor}
+\usepackage{hyperref}
+\definecolor{linkink}{HTML}{0B5352}
+\hypersetup{pdftitle={Deferred Verification of Top-50 Scores in Batch-One Language Model Decoding},
+pdfauthor={Yellow Duck Studio},pdfsubject={Batch-one generation with a verified top-50 score trace},
+pdfkeywords={language model inference, maximum inner product search, quantization, Metal},
+colorlinks=true,urlcolor=linkink,citecolor=linkink,linkcolor=linkink,bookmarksnumbered=true}
+\setlength{\parindent}{1.1em}
+\setlength{\parskip}{1.6pt}
+\setlength{\abovedisplayskip}{6pt}
+\setlength{\belowdisplayskip}{6pt}
+\setlength{\abovedisplayshortskip}{4pt}
+\setlength{\belowdisplayshortskip}{3pt}
+\setlength{\textfloatsep}{10pt}
+\setlength{\intextsep}{9pt}
+\setlength{\belowcaptionskip}{3pt}
+\setlength{\emergencystretch}{1.4em}
+\newcommand{\norm}[1]{\lVert#1\rVert_2}
+\newcommand{\frob}[1]{\lVert#1\rVert_{\mathrm F}}
+\newcommand{\tr}{^{\mathrm{T}}}
+\newcommand{\llama}{\texttt{llama.cpp}}
+\newcommand{\R}{\mathbb R}
+\newcommand{\qedbox}{\hfill\rule{.5em}{.5em}}
+\newcommand{\lead}[1]{\par\medskip\noindent\textbf{#1.}\enspace\ignorespaces}
+\DeclareMathOperator{\Tr}{tr}
+\DeclareMathOperator{\diag}{diag}
+
+\pagestyle{plain}
+\raggedbottom
+\begin{document}
+\begin{center}
+{\fontsize{19}{22.5}\selectfont\bfseries Deferred Verification of Top-50 Scores\\in Batch-One Language Model Decoding\par}
+\vspace{7pt}
+{\large Yellow Duck Studio\par}
+\vspace{3pt}
+{\small 18 December 2026\par}
+\end{center}
+\vspace{-7pt}
+\begin{abstract}
+At batch size one, a language model can reuse its output weights across several positions if it defers verification of the sampled tokens. We use a four-bit index to propose a continuation, check up to 64 vocabulary projections together and recompute a suffix only when a verified token changes its input. On 872 prompts with Gemma 3 270M on one Apple M1 Ultra, throughput increased by 37.25\% over full vocabulary projection on the same GPU decoder and by 9.36\% over the fastest of four optimized immediate-verification controls. All 1,605,200 ranked token IDs and FP32 scores per pass matched the dense CPU reference bit for bit.
+\end{abstract}
+
+\section{Reusing the vocabulary matrix}
+Gemma 3 270M~\cite{gemma} maps each 640-dimensional state to 262,144 logits. Its BF16 vocabulary matrix occupies 320\,MiB. A full projection reads this matrix for every generated token. An immediate selector can screen out many rows, but it must finish ranking the candidates before the transformer can advance.
+
+The transformer consumes the selected token ID. Two different ranked lists can yield the same token under a common random draw. In that case the next hidden state remains valid. We run all 18 layers at every step and retain the states. A batched matrix product screens the vocabulary for each state. We rescore the survivors with the original weights and verify every returned top-50 list before releasing the response.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\linewidth]{rates.pdf}
+\caption{\small Each pair comes from a separate experiment on the same 872 prompts. Both runs include prompt processing, generation, sampling, verification and text decoding. The lower pair compares with the fastest of four immediate selectors.}
+\label{fig:rates}
+\end{figure}
+
+\noindent Over 64,208 output tokens, the decoder saved 25.37 seconds against full projection and 6.37 seconds against the strongest immediate selector in the respective experiments. This schedule suits applications that consume a complete response and its ranked scores. Deferral can increase the wait for the first verified token.
+\clearpage
+
+\section{Provisional selection and verification}
+Let $s_i(x)$ be the reference FP32 dot product of vocabulary row $w_i$ and state $x\in\mathbb R^{640}$. Break ties by increasing row ID. For any subset $S$ of at least $k=50$ rows from $V=262{,}144$, define
+\[
+ \tau=\operatorname{kth}_{i\in S}s_i(x), \qquad
+ \theta=\operatorname{kth}_{1\le i\le V}s_i(x).
+\]
+Since $S$ is a subset of the vocabulary, $\tau\le\theta$ even if $S$ omits the highest-scoring row. We use this fact to separate the speed of drafting from the correctness of verification.
+
+\lead{Draft index}
+Let $\mu$ and $B$ be the mean and covariance of vocabulary rows, and $C$ the second moment of unit-normalized calibration states. With $d=640$, order eigenvalues in descending order and compute
+\[
+ B_\star=0.4 B+0.6\,\Tr(B)I/d,\quad
+ C^{1/2} B_\star C^{1/2}=U\Lambda U\tr,\quad F=C^{1/2}U .
+\]
+Set $\Sigma=(\Lambda+10^{-4}\Tr(\Lambda)I/d)^{1/2}$. For a coordinate block $J$ and a fixed orthogonal rotation $R_J$, encode $(w_i-\mu)F_{:,J}\Sigma_J^{-1/2}R_J$ using 16 uniformly spaced levels and a fitted row scale. Its query is $R_J\tr\Sigma_J^{1/2}(F^{-1})_{J,:}x$. Before quantization, the product equals that block's contribution to the centered logit. The split scaling follows the balancing principle of WUSH~\cite{wush}.
+
+For each transformed row block $y$, initialize $a=2.69\,\mathrm{rms}(y)/7.5$. Four iterations alternate between rounding to a level and fitting its scale,
+\[
+ q=\operatorname{clip}_{[0,15]}\bigl(\operatorname{round}(y/a+7.5)\bigr)-7.5,\qquad
+ a\gets\frac{\langle y,q\rangle}{\norm{q}^2}.
+\]
+We store the four-bit indices $q+7.5$ and the scale. This approximation only affects the choice of provisional rows.
+
+We stratify rows by their counts $c_i$ in calibration top-100 lists. Each group of 32 contributes four candidates using 80 coordinates. These receive another 384 coordinates. Each block of 512 rows then contributes four candidates to $S$, giving $|S|=2{,}048$. Define $r_i=120\norm{(w_i-\mu)F_{:,81:640}}-1.5$ with one-based indices. Add the offsets
+\[
+ b_i^{(1)}=4.25r_i+0.1\log(1+0.2c_i),\qquad b_i^{(2)}=0.9r_i .
+\]
+The second offset replaces the first. Only original-weight scores on $S$ determine $\tau$ and the provisional probability distribution.
+
+\lead{Exclusion rule}
+Suppose the verifier estimates each score with $|\widehat s_i-s_i|\le e_i$. Retain $A=\{i:\widehat s_i+e_i\ge\tau\}$. Every discarded row satisfies
+\[
+ s_i\le\widehat s_i+e_i<\tau\le\theta.
+\]
+Ranking the recomputed scores of $A$ therefore recovers the reference list. The strict exclusion test preserves all ties at the boundary. A poor proposal can enlarge $A$ or cause a replay, but the argument requires no assumption about proposal recall.
+
+\lead{Example}
+For $k=2$, suppose the provisional scores are 12 and 9. The second score gives $\tau=9$. A row with estimate 8.8 and error bound 0.2 must survive, since its score could tie at 9. An estimate of 8.7 with the same bound can be excluded. If an omitted row actually scores 15, its upper bound must reach 15 and it will enter the verified ranking.
+\clearpage
+
+\section{Batched verification and correction}
+Metal packs a block of states into a half-precision matrix and multiplies it by the scaled vocabulary matrix using FP32 accumulators. Each tile checks its scores against the per-position thresholds and writes only candidate IDs. We avoid materializing the full matrix of logits. Surviving rows are rescored from the original BF16 weights with the reference order of FP32 fused multiply-add operations and lane reductions.
+
+\lead{Numerical scope}
+At setup we check $\norm{w_i}^2<1.09$ for all rows and scale the weights by $2^{11}$ before conversion to FP16. The guard in original logit units is
+\[
+ e(x)=0.0008\,\norm{x}+0.003 .
+\]
+To estimate the rounding error, set $u_{16}=2^{-11}$, $u_{32}=2^{-24}$ and $\gamma_n=nu_{32}/(1-nu_{32})$. Under nearest rounding with possible flushing of subnormals, conversion of the state contributes at most $u_{16}\norm{x}+\sqrt{640}\,2^{-14}$ in norm. Scaled BF16 weights in the normal FP16 range are exactly representable. A flushed weight contributes at most $2^{-25}$ in original units. Assuming FP32 accumulation and no overflow, a conservative estimate for the coefficient of $\norm{x}$ is
+\[
+ \sqrt{1.09}\,\bigl(u_{16}+(1+u_{16})\gamma_{640}+\gamma_{44}\bigr)
+ +\sqrt{640}\,2^{-25}<0.00056 .
+\]
+The additive state-conversion term is below $0.0017$. These estimates motivate the guard under the stated arithmetic model. Hardware agreement is empirical. The implementation checks matrix lane order at startup. At runtime it repeats the request on the CPU if the cutoff is nonfinite, the computed state norm exceeds $2^{15}$ or the candidate count lies outside $[50,512]$.
+
+\lead{Path agreement}
+The host applies a fixed uniform draw at each position to the verified top-50 cumulative probabilities in FP64 at temperature one. At the first divergent token, all inputs through that position are valid. We keep its verified scores, substitute the correct token and recompute the dependent suffix with the same draws. Induction gives path agreement whenever the verifier and transformer agree with the reference. The final draw has no dependent state. A third correction triggers a complete CPU replay. Timing includes computation after an end token and all discarded work.
+
+\lead{Cost}
+Per returned position, the draft scored 2,048 original rows and verification rescored another 53.49 on average. The immediate index with exponent $2/3$ scored 2,197.82 original rows per position. The deferred path also evaluates the entire vocabulary in its matrix product. Its advantage depends on sharing the weight reads across positions. The score counts describe the accepted path. The draft index occupies 62.13\,MiB and the scaled verifier matrix occupies another 320\,MiB, excluding the model and runtime buffers.
+
+\lead{Related work}
+Speculative decoding verifies proposed continuations in blocks~\cite{leviathan}. Reduced vocabularies and low-rank draft heads also lower projection cost~\cite{specv,slim}. Here the target transformer computes the states directly. The verifier checks the vocabulary projection and reuses states whenever the sampled token agrees.
+\clearpage
+
+\section{Evaluation on a shared GPU decoder}
+We ran Gemma 3 270M base on an Apple M1 Ultra (128\,GiB, macOS 27.2). We fit the index on 28,593 states from 640 training conversations~\cite{data} and 128 training prefixes each from WikiText-2~\cite{wiki} and MBPP~\cite{mbpp}. We tuned on 124 other inputs. Evaluation covered 360 conversations and 512 prose or code prefixes. These workloads informed development.
+
+Each pass returned 32,104 tokens. We shuffled prompts and reversed each prompt's randomized method order on the second pass. We divided returned tokens by total time from context reset to text decoding, including retries and excluding loading, fitting, compilation and hashing. We used 20,000 paired bootstrap resamples of prompts within cohort and workload, keeping both passes together, to estimate 95\% percentile intervals.
+
+\lead{Full vocabulary projection}
+The baseline scores all 262,144 rows and selects the top 50 on the GPU at every step. The three methods in Table~\ref{tab:base} share the transformer, packed weights, Metal queue and host sampler. The immediate index uses exponent $2/3$ without lookahead.
+
+\begin{table}[ht]
+\centering\small
+\caption{\small Output tokens per second by generation limit. Gains compare deferred and full scoring.}
+\label{tab:base}\vspace{4pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+Limit & Prompts & Full & Immediate & Deferred & Gain over full\\
+\midrule
+24 & 288 & 675.28 & 843.01 & 925.53 & 37.06\%\\
+32 & 512 & 692.68 & 868.12 & 950.15 & 37.17\%\\
+128 & 72 & 685.27 & 864.75 & 942.52 & 37.54\%\\
+\midrule
+All & 872 & 686.82 & 861.67 & \textbf{942.65} & \textbf{37.25\%}\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\noindent Over both passes, elapsed time fell from 93.486\,s to 68.115\,s (27.14\% less time). The throughput gain was 37.25\% [36.13\%, 38.14\%]. Immediate screening took 74.516\,s. Deferral saved a further 6.401\,s in this experiment.
+
+\lead{Optimized controls}
+In a separate experiment, each immediate index used a 448-coordinate first bound, a 192-coordinate refinement, fitted error metrics and original-weight scoring. We tested two coding exponents, each with and without two-position lookahead.
+
+\begin{table}[ht]
+\centering\small
+\caption{\small Four local controls and the proposed decoder. Intervals compare against each fixed control.}
+\label{tab:control}\vspace{4pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrr@{}}
+\toprule
+Method & $\mu$s/token & Tokens/s & Deferred gain [95\% interval]\\
+\midrule
+Balanced ($1/2$) & 1165.19 & 858.23 & 9.86\% [8.97, 10.57]\\
+Two-thirds ($2/3$) & 1159.83 & 862.19 & 9.36\% [8.44, 10.08]\\
+Balanced + lookahead & 1168.09 & 856.10 & 10.14\% [9.19, 10.95]\\
+Two-thirds + lookahead & 1160.80 & 861.47 & 9.45\% [8.50, 10.27]\\
+Deferred verification & 1060.60 & \textbf{942.86} & ---\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\noindent Reselecting the fastest aggregate control in every resample gave a gain of 9.36\% [8.40\%, 10.04\%], equivalent to 8.56\% less time. The deferred decoder corrected 17 continuations and discarded 352 positions per pass. Across both experiments, all 13,952 requests matched the SHA-256 digests of CPU-ranked IDs and scores, sampled tokens and decoded text. None required CPU recovery.
+\clearpage
+
+\section{Comparison with standard inference libraries}
+We repeated 180 conversation prompts with identical input IDs, seeds and stopping rules. The output limit was 24 tokens for 96 short and 48 longer inputs, and 128 tokens for 36 others. We timed one warm request at a time, reversing engine order on pass two. Timing included device synchronization and excluded interprocess communication.
+
+The unmodified \llama{} library~\cite{llama} used our host sampler. MLX LM~\cite{mlx} used native sampling and either BF16 or four-bit affine weights (group size 64). All paths sampled the top 50 at temperature one. Precision and random draws can change the output and its length.
+
+\begin{table}[ht]
+\centering\small
+\caption{\small Deferred throughput divided by each row's throughput over two passes. Matches count complete score traces equal to the CPU reference out of 360. MLX LM scores were unrecorded.}
+\label{tab:stock}\vspace{4pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrrrr@{}}
+\toprule
+Engine & Device & Tokens & Tokens/s & Ratio & Matches\\
+\midrule
+\llama{} FP32 & CPU & 15,920 & 78.63 & \(9.26\times\) & 360\\
+\llama{} FP16 & GPU & 16,032 & 250.04 & \(2.91\times\) & 0\\
+\llama{} Q4\_0 & CPU & 15,984 & 376.21 & \(1.94\times\) & 0\\
+\llama{} Q4\_0 & GPU & 15,996 & 281.43 & \(2.59\times\) & 0\\
+\midrule
+MLX LM BF16 & GPU & 15,966 & 166.14 & \(4.38\times\) & ---\\
+MLX LM 4-bit & GPU & 15,728 & 180.97 & \(4.02\times\) & ---\\
+\midrule
+Full projection & GPU & 15,920 & 575.79 & \(1.26\times\) & 360\\
+Deferred verification & GPU & 15,920 & \textbf{728.17} & \(1.00\times\) & 360\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\noindent Against the fastest external configuration, \llama{} Q4\_0 on CPU, deferred throughput was \(1.94\times\) as high (95\% interval \(1.86\)--\(2.01\times\)). On the 170 prompts where every method reached the token limit in both passes, the ratio was \(1.95\times\). Deferred throughput was \(4.02\times\) that of four-bit MLX LM. Against the FP32 CPU reference, it achieved \(9.26\times\) throughput with all 360 traces identical.
+
+\lead{Interpretation}
+Cross-engine ratios include device and sampler differences. Table~\ref{tab:base} isolates the vocabulary stage and shows a 27.14\% reduction in complete response time. Table~\ref{tab:control} measures the additional gain from changing the draft and verification schedule. The study covers one device and model. Streaming latency remains untested.
+
+
+\begingroup
+\makeatletter
+\renewcommand\section{\@startsection{section}{1}{0pt}{6pt}{4pt}{\normalfont\large\bfseries}}
+\makeatother
+\fontsize{8.6}{9.8}\selectfont
+\begin{thebibliography}{99}
+\setlength{\itemsep}{0.65pt}\setlength{\parsep}{0pt}\raggedright
+\bibitem{gemma} Google. \href{https://huggingface.co/google/gemma-3-270m/tree/9b0cfec892e2bc2afd938c98eabe4e4a7b1e0ca1}{Gemma 3 270M}. Base checkpoint, revision \texttt{9b0cfec8}.
+\bibitem{wush} J. Chen et al. \href{https://arxiv.org/abs/2512.00956v3}{WUSH: Near-Optimal Adaptive Transforms for LLM Quantization}. arXiv:2512.00956v3.
+\bibitem{leviathan} Y. Leviathan, M. Kalman and Y. Matias. \href{https://arxiv.org/abs/2211.17192}{Fast Inference from Transformers via Speculative Decoding}. ICML, 2023.
+\bibitem{specv} M. Williams et al. \href{https://arxiv.org/abs/2602.13836}{Speculative Decoding with a Speculative Vocabulary}. arXiv:2602.13836.
+\bibitem{slim} A. Plaksin et al. \href{https://arxiv.org/abs/2605.10453}{SlimSpec: Low-Rank Draft LM-Head for Accelerated Speculative Decoding}. arXiv:2605.10453.
+\bibitem{data} T. Dettmers. \href{https://huggingface.co/datasets/timdettmers/openassistant-guanaco/tree/831dabac2283d99420cda0b673d7a2a43849f17a}{OpenAssistant-Guanaco}, revision \texttt{831dabac}.
+\bibitem{wiki} Salesforce. \href{https://huggingface.co/datasets/Salesforce/wikitext/tree/b08601e04326c79dfdd32d625aee71d232d685c3}{WikiText-2, raw}, revision \texttt{b08601e0}.
+\bibitem{mbpp} Google Research. \href{https://huggingface.co/datasets/google-research-datasets/mbpp/tree/4bb6404fdc6cacfda99d4ac4205087b89d32030c}{Mostly Basic Python Problems}, full split, revision \texttt{4bb6404f}.
+\bibitem{llama} The ggml authors. \href{https://github.com/ggml-org/llama.cpp/commit/ce045362e1b7d8ee0302c3f39da47a4e481c9e09}{\llama{}}, commit \texttt{ce045362}. Inference library and CPU reference.
+\bibitem{mlx} MLX contributors. \href{https://github.com/ml-explore/mlx-lm/blob/v0.32.2/mlx_lm/generate.py}{MLX LM 0.32.2, generation loop} and \href{https://github.com/ml-explore/mlx-lm/blob/v0.32.2/mlx_lm/sample_utils.py}{sampling routines}. MLX 0.32.5.
+\end{thebibliography}
+\endgroup
+\end{document}
+

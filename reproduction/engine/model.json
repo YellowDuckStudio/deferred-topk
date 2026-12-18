@@ -1,0 +1,71 @@
+{
+  "id": "google/gemma-3-270m",
+  "sha": "9b0cfec892e2bc2afd938c98eabe4e4a7b1e0ca1",
+  "siblings": [
+    {
+      "rfilename": ".gitattributes",
+      "blobId": "52373fe24473b1aa44333d318f578ae6bf04b49b",
+      "size": 1570
+    },
+    {
+      "rfilename": "README.md",
+      "blobId": "14e1731f6af85675e8edcf8e270df41a31cbbf25",
+      "size": 28276
+    },
+    {
+      "rfilename": "added_tokens.json",
+      "blobId": "e17bde03d42feda32d1abfca6d3b598b9a020df7",
+      "size": 35
+    },
+    {
+      "rfilename": "config.json",
+      "blobId": "48bf8ed00bfb682ff0d4713914e9934c85caae4f",
+      "size": 1352
+    },
+    {
+      "rfilename": "generation_config.json",
+      "blobId": "2a395e46010392fc17bc69095c79bf3ec0febcb3",
+      "size": 133
+    },
+    {
+      "rfilename": "model.safetensors",
+      "blobId": "9998b3f247a12247a791fd172f5b3f6c44a78363",
+      "size": 536223056,
+      "lfs": {
+        "sha256": "abb58eb73aece5163624090d5383c59cbcdb9e9539ec84cb864f74386c4b21d5",
+        "size": 536223056,
+        "pointerSize": 134
+      }
+    },
+    {
+      "rfilename": "special_tokens_map.json",
+      "blobId": "1a6193244714d3d78be48666cb02cdbfac62ad86",
+      "size": 662
+    },
+    {
+      "rfilename": "tokenizer.json",
+      "blobId": "8d5bbd14966010dddf92b58a87bb9f58cb53d7b6",
+      "size": 33384570,
+      "lfs": {
+        "sha256": "7d4046bf0505a327dd5a0abbb427ecd4fc82f99c2ceaa170bc61ecde12809b0c",
+        "size": 33384570,
+        "pointerSize": 133
+      }
+    },
+    {
+      "rfilename": "tokenizer.model",
+      "blobId": "14f810a829755bae3fafd6f97096dbd2eac556bd",
+      "size": 4689074,
+      "lfs": {
+        "sha256": "1299c11d7cf632ef3b4e11937501358ada021bbdf7c47638d13c0ee982f2e79c",
+        "size": 4689074,
+        "pointerSize": 132
+      }
+    },
+    {
+      "rfilename": "tokenizer_config.json",
+      "blobId": "550423832ceb5344d2910f2a099d79da8e850686",
+      "size": 1155375
+    }
+  ]
+}

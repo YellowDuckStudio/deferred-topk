@@ -1,0 +1,18 @@
+{
+  "g4": {
+    "name": "gemma",
+    "dtype": "bf16",
+    "kernel": 3,
+    "order": 9,
+    "head": "seed",
+    "dual": true,
+    "inline": true,
+    "poll": 30,
+    "threads": 4,
+    "prefill": 4,
+    "early": true,
+    "sparse": 1,
+    "gpu": 4,
+    "chain": 64
+  }
+}
